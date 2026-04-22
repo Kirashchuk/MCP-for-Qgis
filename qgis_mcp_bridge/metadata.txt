@@ -1,0 +1,16 @@
+[general]
+name=QGIS MCP Bridge
+qgisMinimumVersion=3.20
+qgisMaximumVersion=3.99
+description=Bridge a live QGIS session to Codex through a localhost JSON socket.
+version=0.1.0
+author=OpenAI Codex
+email=noreply@example.com
+about=Provides a local bridge for Codex MCP tools to inspect and edit vector layers in a live QGIS session with automatic GeoPackage backups before mutating operations.
+category=Plugins
+hasProcessingProvider=no
+experimental=True
+deprecated=False
+server=False
+tags=mcp,codex,automation,vector editing,bridge
+
