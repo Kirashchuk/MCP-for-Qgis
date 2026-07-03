@@ -1,0 +1,5 @@
+{$QGIS_MONITOR_DOMAIN} {
+    tls {$QGIS_MONITOR_TLS_EMAIL}
+    encode zstd gzip
+    reverse_proxy web:8765
+}

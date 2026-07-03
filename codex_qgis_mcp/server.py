@@ -36,6 +36,14 @@ MUTATING = types.ToolAnnotations(
 def create_mcp_server(client=None):
     bridge_client = client or BridgeClient()
     mcp = FastMCP("qgis")
+    monitoring_service = None
+
+    def monitor():
+        nonlocal monitoring_service
+        if monitoring_service is None:
+            from .monitoring import MonitoringService
+            monitoring_service = MonitoringService()
+        return monitoring_service
 
     @mcp.tool(
         name="qgis_session_status",
@@ -210,6 +218,84 @@ def create_mcp_server(client=None):
                 "scope": scope.to_bridge(),
             },
         )
+
+    @mcp.tool(
+        name="monitoring_status",
+        description="Return field-monitoring mode, freshness, counts, latest acquisition and recent jobs.",
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def monitoring_status() -> dict[str, Any]:
+        return monitor().overview()
+
+    @mcp.tool(
+        name="monitoring_import_fields",
+        description="Import a local ZIP Shapefile, GeoJSON or GeoPackage into an immutable normalized field set.",
+        annotations=MUTATING,
+        structured_output=True,
+    )
+    def monitoring_import_fields(path: str, farm_name: str = "Демо-господарство") -> dict[str, Any]:
+        return monitor().import_fields(path, farm_name=farm_name)
+
+    @mcp.tool(
+        name="monitoring_run_job",
+        description="Run an idempotent monitoring job using explicit provider/date/cloud filters; mock is offline and never reported as live.",
+        annotations=MUTATING,
+        structured_output=True,
+    )
+    def monitoring_run_job(
+        provider: Literal["mock", "cdse", "cdse_cog"] = "mock",
+        start_date: str | None = None,
+        end_date: str | None = None,
+        max_cloud_cover: float = 80.0,
+    ) -> dict[str, Any]:
+        return monitor().run_job(provider, start_date, end_date, max_cloud_cover)
+
+    @mcp.tool(
+        name="monitoring_job_status",
+        description="Return state, provenance summary and per-scene results for one monitoring job.",
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def monitoring_job_status(job_id: str) -> dict[str, Any]:
+        result = monitor().get_job(job_id)
+        return result or {"job_id": job_id, "state": "not_found"}
+
+    @mcp.tool(
+        name="monitoring_report",
+        description="Return field time series and explainable rule-based alerts without making an agronomic diagnosis.",
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def monitoring_report(field_id: str, index_name: Literal["NDVI", "NDRE", "NDMI", "NDWI", "EVI", "SAVI"] = "NDVI") -> dict[str, Any]:
+        return {
+            "field_id": field_id,
+            "index": index_name,
+            "points": monitor().time_series(field_id, index_name),
+            "alerts": [item for item in monitor().alerts() if item["field_id"] == field_id and item["index_name"] == index_name],
+            "disclaimer": "Індекси є сигналами для огляду, а не агрономічним діагнозом.",
+        }
+
+    @mcp.tool(
+        name="monitoring_alerts",
+        description="Return all active explainable rule-based monitoring alerts with field, scene and source links.",
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def monitoring_alerts() -> dict[str, Any]:
+        return {
+            "alerts": monitor().alerts(),
+            "disclaimer": "Алерти вказують на потребу огляду, а не встановлюють агрономічний діагноз.",
+        }
+
+    @mcp.tool(
+        name="monitoring_qgis_qa_manifest",
+        description="Return a typed read-only list of generated GeoTIFF/COG assets for manual QGIS QA and visualisation.",
+        annotations=READ_ONLY,
+        structured_output=True,
+    )
+    def monitoring_qgis_qa_manifest(limit: int = 100) -> dict[str, Any]:
+        return monitor().qgis_qa_manifest(limit=limit)
 
     return mcp
 

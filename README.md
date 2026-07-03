@@ -1,5 +1,167 @@
 # QGIS MCP Bridge for Codex
 
+## Field monitoring MVP
+
+This repository also contains a local-first, deterministic Sentinel-2 field-monitoring vertical slice. It preserves the QGIS bridge split: the QGIS 3.20.1 plugin remains Python 3.9.5 and vector-focused; all raster work runs in the Python 3.11+ process.
+
+The one-command demo imports a copy of one polygon from `C:\Users\user\Desktop\Агро\Shape QGIS Migration\Forward 2023.shp` when available. It never edits that source. If the source is absent, it creates a clearly labelled synthetic polygon. Satellite arrays are deterministic offline fixtures and are always displayed as `OFFLINE MOCK — НЕ LIVE`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_monitoring_demo.ps1
+```
+
+Open `http://127.0.0.1:8765/monitoring`.
+
+The dashboard intentionally has no external basemap or analytics: viewing a field does not send its map extent to a public tile provider.
+
+The demo executes:
+
+```text
+field copy → CRS/geometry validation → stable field_id → scene discovery
+→ SCL mask → NDVI/NDRE/NDMI/NDWI/EVI/SAVI → field crop
+→ COG/GeoTIFF → zonal statistics → explainable alerts → dashboard/export
+```
+
+Run the worker once without the web server:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_monitor_worker.ps1 -Provider mock -StartDate 2026-06-01 -EndDate 2026-06-30 -MaxCloudCover 80
+```
+
+Demo outputs are under `runtime\monitoring-demo` by default (operational commands use `QGIS_MONITOR_RUNTIME`):
+
+- `monitoring.sqlite3`: farms, fields, scenes, jobs, statistics, alerts and audit log;
+- `imports\`: SHA-256-preserved input and normalized GeoJSON copy;
+- `cogs\<field_id>\<scene_id>\<algorithm_version>\`: RGB and index GeoTIFF/COG assets;
+- `fixtures\`: local demo derivative, never the canonical farm file.
+
+### Live CDSE mode
+
+The currently running credentialless live mode uses official CDSE STAC for scene discovery, requires an exact product-URI match in Element 84 Earth Search, and window-reads only the farm AOI from the public Sentinel-2 COG bucket. It does not require CDSE credentials:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_monitoring_live.ps1
+```
+
+Open `http://127.0.0.1:8765/monitoring`. This mode is named `cdse_cog`; the UI and provenance identify both the authoritative CDSE item and the public COG asset. Earth Search is a free public catalogue without a production SLA, so the exact-product check fails closed rather than substituting a different acquisition.
+
+The CDSE adapter performs official STAC catalogue discovery with AOI, date and cloud filters, then retrieves only the AOI pixels through the authenticated Sentinel Hub Process API. Spectral bands and SCL are requested separately so bilinear and nearest-neighbour resampling cannot be mixed. OAuth tokens are cached in memory and secrets are read only from environment variables:
+
+```powershell
+$env:QGIS_MONITOR_PROVIDER = "cdse"
+$env:QGIS_MONITOR_RUNTIME = "C:\secure\agro-monitor-runtime"
+$env:CDSE_SH_CLIENT_ID = "<OAuth client id>"
+$env:CDSE_SH_CLIENT_SECRET = "<secret from a secret store>"
+.\.venv\Scripts\python.exe -m codex_qgis_mcp.preview_server --with-scheduler
+```
+
+Create a machine-to-machine OAuth client in the CDSE Sentinel Hub dashboard. Without both credentials the job fails explicitly after catalogue discovery and no raster is marked processed. SciHub is not used. Planet is not enabled because the free trial is not licensed for this internal commercial case. See [the dated source matrix](docs/source-matrix-2026-07-03.md).
+
+### Web hosting
+
+Native localhost host (currently usable even while the Docker/WSL reboot is pending):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_monitoring_live.ps1
+```
+
+Local/private host (the port is bound only to `127.0.0.1`):
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env: set a long random web password, provider and CDSE OAuth credentials.
+docker compose up --build -d
+```
+
+Public HTTPS host requires a server with Docker, a DNS name pointed to it, inbound TCP 80/443, and non-placeholder values in `.env`. Caddy obtains/renews TLS certificates; the application still enforces Basic Auth:
+
+```powershell
+docker compose -f compose.yaml -f compose.public.yaml up --build -d
+docker compose -f compose.yaml -f compose.public.yaml ps
+```
+
+Open `https://<QGIS_MONITOR_DOMAIN>/monitoring`. Do not expose port 8765 directly to the Internet. The persistent `monitoring-data` volume contains SQLite, imports and COGs; back it up before upgrades.
+
+Docker Desktop 4.80.0 and WSL 2.7.10.0 are installed on this workstation. The Docker engine cannot start until AMD-V/SVM is enabled in UEFI and Windows is rebooted after the WSL/Virtual Machine Platform installation. Until then, use the native localhost command above. Docker Desktop licensing is free only for personal use, education, non-commercial open source, or qualifying small businesses; verify the organization category before commercial deployment.
+
+### Field imports
+
+Use the dashboard or MCP tool `monitoring_import_fields`. Supported formats are ZIP Shapefile, GeoJSON and GeoPackage. ZIP imports require same-stem `.shp`, `.shx`, `.dbf` and `.prj`; `.cpg` absence is warned. Archive traversal, symlinks and expanded size are bounded. CRS is mandatory, geometries are validated/repaired into a separate WGS84 copy, and duplicates are identified by normalized geometry SHA-256. `field_id` is UUIDv5 over farm identity plus normalized geometry, so renaming a field does not change its identity.
+
+### Quality and formulas
+
+The target grid is 10 m. 20 m spectral bands use bilinear resampling; SCL uses nearest-neighbour. SCL classes 0, 1, 3, 7, 8, 9, 10 and 11 are invalid. NoData is `NaN` internally and `-9999` in index GeoTIFFs. Spectral scale/offset comes from each STAC asset; negative reflectance is clamped to zero to match Sentinel Hub `harmonizeValues=true`. This can saturate normalized indices for atmospherically over-corrected pixels, so EVI/SAVI and the source RGB should be reviewed alongside NDVI. Each observation also has a masked true-colour RGB COG for the web map. Formulas and complete provenance are documented in [the monitoring specification](docs/monitoring-spec.md).
+
+Alerts use a configurable absolute deviation from the historical median:
+
+```powershell
+$env:QGIS_MONITOR_ALERT_THRESHOLD = "0.05"
+$env:QGIS_MONITOR_ALERT_MIN_HISTORY = "2"
+```
+
+Every alert states its rule, observed value, baseline, deviation, threshold and scene URL. It is a review signal, not a diagnosis.
+
+### Hermes MCP and cron
+
+Hermes Agent is optional. Put secrets in `~/.hermes/.env` or its OAuth store, never in prompts or this repository. Add a least-privilege stdio server entry to `~/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  agro_monitor:
+    command: "C:\\Users\\user\\Desktop\\MCP for QGIS\\.venv\\Scripts\\python.exe"
+    args: ["-m", "codex_qgis_mcp.server"]
+    env:
+      QGIS_MONITOR_PROVIDER: "cdse_cog"
+      QGIS_MONITOR_RUNTIME: "C:\\Users\\user\\Desktop\\MCP for QGIS\\runtime\\monitoring-live"
+    tools:
+      include: [monitoring_status, monitoring_run_job, monitoring_job_status, monitoring_report, monitoring_alerts, monitoring_qgis_qa_manifest]
+      resources: false
+      prompts: false
+```
+
+Do not expose `monitoring_import_fields` to unattended cron. A self-contained cron prompt for a reviewed CDSE configuration is:
+
+```powershell
+hermes cron create "0 */6 * * *" "Use only the allowlisted agro_monitor MCP tools. Call monitoring_run_job with provider='cdse_cog', start_date equal to seven calendar days before today, end_date equal to today, and max_cloud_cover=70. Then call monitoring_status and monitoring_alerts. State the newest acquisition timestamp, provider, job state, scene count, and any skip/failure reason. For each alert include field, index, observed value, historical baseline, threshold explanation, and source scene URL. Explicitly say that indices are review signals, not agronomic diagnoses. If there are no new scenes, no failed job, and no alerts, respond only [SILENT]. Never request, print, or infer credentials; never call QGIS mutation tools." --name "agro-sentinel-review" --workdir "C:\Users\user\Desktop\MCP for QGIS" --deliver local
+hermes gateway
+hermes cron status
+```
+
+Hermes cron runs in fresh sessions, so the prompt is deliberately self-contained. The EO pipeline and alert calculation do not depend on an LLM.
+
+### Backup and restore
+
+Stop the preview/worker before a filesystem backup so SQLite and COGs are captured consistently:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\backup_monitoring.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\restore_monitoring.ps1 -Backup ".\runtime\backups\monitoring-YYYYMMDD-HHMMSS.zip"
+```
+
+Restore expands to a new dated directory and never overwrites the active runtime. Point `QGIS_MONITOR_RUNTIME` at the restored `monitoring` directory, run `/api/monitor/health`, compare counts, then switch operational configuration. QGIS layer-mutation backups remain separate under the plugin's `runtime\backups\*.gpkg`.
+
+### Health, tests and operational limits
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8765/api/monitor/health
+.\.venv\Scripts\python.exe -m unittest discover -s tests\server -p "test_*.py"
+& 'C:\Program Files\QGIS 3.20.1\bin\python-qgis.bat' -m unittest discover -s tests\qgis_plugin -p "test_*.py"
+```
+
+Current limits:
+
+- local SQLite is single-host/single-worker MVP storage; move to PostGIS before concurrent workers or multi-user writes;
+- local COGs require capacity monitoring and tested backups;
+- mock AOIs are capped at 512×512 pixels at true 10 m and fail rather than silently resample;
+- CDSE STAC discovery is limited to the first 100 matching items per request in this MVP;
+- `cdse_cog` requires no credentials but depends on exact Earth Search product coverage and its public-service availability;
+- direct `cdse` Process API mode requires a registered Sentinel Hub OAuth client and consumes processing units;
+- CDSE quota, product latency, cloud cover and SCL errors can create observation gaps;
+- no “real-time” claim is made: the UI shows acquisition time and the reason a scene was skipped;
+- QGIS 3.44 docs are conceptual; plugin behavior is verified against installed QGIS 3.20.1.
+
+Architecture, security and external-resource decisions are in [ADR-0002](docs/adr/ADR-0002-field-monitoring-runtime.md), [the threat model](docs/threat-model.md) and [the dated audit](docs/audit-2026-07-03.md).
+
 This project connects Codex to a live `QGIS 3.20.1` desktop session through a two-part bridge:
 
 - `qgis_mcp_bridge/`: a QGIS desktop plugin running inside QGIS on the bundled Python `3.9.5`

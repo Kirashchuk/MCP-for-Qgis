@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QGIS_MONITOR_PORT:-8765}:8765"
+    env_file: ${QGIS_MONITOR_ENV_FILE:-.env}
+    environment:
+      QGIS_MONITOR_RUNTIME: /data
+    volumes:
+      - monitoring-data:/data
+
+volumes:
+  monitoring-data:

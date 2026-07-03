@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Моніторинг полів — супутникові сигнали</title>
+  <link rel="stylesheet" href="/static/vendor/ol.css">
+  <link rel="stylesheet" href="/static/monitoring.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="overline">Agro EO · внутрішній контур</p>
+      <h1>Моніторинг полів</h1>
+      <p class="subtitle">Sentinel‑2 L2A · індекси для огляду, не агрономічний діагноз</p>
+    </div>
+    <div class="top-actions">
+      <span id="mode-badge" class="mode-badge">Завантаження…</span>
+      <button id="run-button" type="button">Оновити дані</button>
+      <a class="button-link" href="/api/monitor/export/stats.csv">CSV експорт</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="kpi-grid">
+      <article><span>Останній знімок</span><strong id="latest-date">—</strong><small id="freshness">—</small></article>
+      <article><span>Хмарність поля</span><strong id="cloud-kpi">—</strong><small>за SCL/NoData маскою</small></article>
+      <article><span>Валідні пікселі</span><strong id="valid-kpi">—</strong><small id="pixel-count">—</small></article>
+      <article><span>Сигнали</span><strong id="alert-count">—</strong><small>налаштовувані правила</small></article>
+    </section>
+
+    <section class="workspace">
+      <div class="map-card">
+        <div class="card-head">
+          <div><p class="overline">AOI господарства</p><h2>Карта полів</h2></div>
+          <span id="field-count">0 полів</span>
+        </div>
+        <div id="monitor-map"></div>
+      </div>
+
+      <aside class="control-card">
+        <div class="card-head"><div><p class="overline">Зріз</p><h2>Поле · дата · індекс</h2></div></div>
+        <label>Поле<select id="field-select"></select></label>
+        <label>Шар<select id="index-select"><option value="TRUE_COLOR">Натуральні кольори</option><option>NDVI</option><option>NDRE</option><option>NDMI</option><option>NDWI</option><option>EVI</option><option>SAVI</option></select></label>
+        <label>Дата<select id="date-select"></select></label>
+        <dl class="details" id="point-details"></dl>
+        <a id="geotiff-link" class="export-link is-disabled" href="#">GeoTIFF / COG експорт</a>
+        <p class="note">Показуємо дату acquisition, processing baseline, джерело та якість. Пропуск через хмарність не заповнюється вигаданими даними.</p>
+      </aside>
+    </section>
+
+    <section class="lower-grid">
+      <article class="chart-card">
+        <div class="card-head"><div><p class="overline">Історія</p><h2>Часовий ряд медіани</h2></div><span id="series-label">NDVI</span></div>
+        <canvas id="series-chart" width="900" height="280"></canvas>
+      </article>
+      <article class="alerts-card">
+        <div class="card-head"><div><p class="overline">Review queue</p><h2>Пояснювані алерти</h2></div></div>
+        <div id="alerts-list" class="alerts-list"><p class="empty">Немає алертів.</p></div>
+      </article>
+    </section>
+
+    <section class="import-card">
+      <div><p class="overline">Межі</p><h2>Імпорт без зміни оригіналу</h2><p>ZIP Shapefile, GeoJSON або GeoPackage. CRS, геометрії, sidecar-файли й дублікати перевіряються.</p></div>
+      <form id="import-form"><input name="farm_name" value="Господарство"><input name="file" type="file" accept=".zip,.geojson,.json,.gpkg" required><button type="submit">Імпортувати</button></form>
+      <pre id="operation-log">Готово.</pre>
+    </section>
+  </main>
+
+  <script src="/static/vendor/ol.js"></script>
+  <script src="/static/monitoring.js"></script>
+</body>
+</html>

@@ -1,8 +1,13 @@
 import base64
+import binascii
+import json
+import os
+import secrets
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
@@ -10,6 +15,13 @@ from pydantic import BaseModel, Field, model_validator
 from .business_plan import BusinessPlanService
 from .bridge_client import BridgeClient, BridgeProtocolError, QgisBridgeError
 from .snapshot_store import SnapshotStore
+
+
+class MonitoringJobInput(BaseModel):
+    provider: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    max_cloud_cover: float = Field(default=80.0, ge=0, le=100)
 
 
 class PreviewViewInput(BaseModel):
@@ -49,30 +61,66 @@ def create_app(
     client: BridgeClient | None = None,
     snapshot_store: SnapshotStore | None = None,
     business_plan_service: BusinessPlanService | None = None,
+    monitoring_service=None,
+    monitoring_scheduler=None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> FastAPI:
     bridge_client = client or BridgeClient()
     snapshot_db = snapshot_store or SnapshotStore()
     business_plan = business_plan_service or BusinessPlanService()
+    monitor_instance = monitoring_service
     app = FastAPI(title="QGIS Local Preview", docs_url=None, redoc_url=None)
+    web_user = os.environ.get("QGIS_MONITOR_WEB_USER")
+    web_password = os.environ.get("QGIS_MONITOR_WEB_PASSWORD")
+    if bool(web_user) != bool(web_password):
+        raise RuntimeError("QGIS_MONITOR_WEB_USER and QGIS_MONITOR_WEB_PASSWORD must be configured together.")
+    if web_password and len(web_password) < 16:
+        raise RuntimeError("QGIS_MONITOR_WEB_PASSWORD must contain at least 16 characters.")
 
     web_root = Path(__file__).resolve().parent / "web"
     app.mount("/static", StaticFiles(directory=str(web_root)), name="static")
 
     @app.middleware("http")
     async def disable_preview_caching(request: Request, call_next):
+        if web_user and request.url.path != "/healthz":
+            authorization = request.headers.get("Authorization", "")
+            authenticated = False
+            if authorization.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(authorization[6:], validate=True).decode("utf-8")
+                    supplied_user, supplied_password = decoded.split(":", 1)
+                    authenticated = secrets.compare_digest(supplied_user, web_user) and secrets.compare_digest(
+                        supplied_password, web_password
+                    )
+                except (binascii.Error, ValueError, UnicodeDecodeError):
+                    authenticated = False
+            if not authenticated:
+                return Response(
+                    content="Authentication required.", status_code=401,
+                    headers={"WWW-Authenticate": 'Basic realm="Agro EO", charset="UTF-8"'},
+                )
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if request.url.path in {"/", "/monitoring"} or request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
         if request.url.path.endswith(".js") and response.headers.get("content-type") == "application/javascript":
             response.headers["content-type"] = "application/javascript; charset=utf-8"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     def _bridge_error_text(exc: Exception) -> str:
         return str(exc)
+
+    def _monitor():
+        nonlocal monitor_instance
+        if monitor_instance is None:
+            from .monitoring import MonitoringService
+            monitor_instance = MonitoringService()
+        return monitor_instance
 
     def _build_live_payload(
         payload: dict[str, Any],
@@ -150,6 +198,10 @@ def create_app(
     @app.get("/")
     def index():
         return FileResponse(web_root / "index.html")
+
+    @app.get("/monitoring")
+    def monitoring_index():
+        return FileResponse(web_root / "monitoring.html")
 
     @app.get("/healthz")
     def healthz():
@@ -267,7 +319,141 @@ def create_app(
             raise HTTPException(status_code=404, detail="Snapshot not found.")
         return Response(content=snapshot_record["png_bytes"], media_type="image/png")
 
+    @app.get("/api/monitor/overview")
+    def monitoring_overview():
+        return _monitor().overview()
+
+    @app.get("/api/monitor/health")
+    def monitoring_health():
+        payload = _monitor().health()
+        return Response(
+            content=json.dumps(payload, ensure_ascii=False),
+            media_type="application/json",
+            status_code=200 if payload["ok"] else 503,
+        )
+
+    @app.get("/api/monitor/scheduler")
+    def monitoring_scheduler_status():
+        if monitoring_scheduler is None:
+            return {"enabled": False, "running": False}
+        return monitoring_scheduler.status()
+
+    @app.post("/api/monitor/scheduler/run-now")
+    def monitoring_scheduler_run_now():
+        if monitoring_scheduler is None:
+            raise HTTPException(status_code=409, detail="In-process scheduler is not enabled.")
+        result = monitoring_scheduler.run_now()
+        return Response(
+            content=json.dumps(result, ensure_ascii=False),
+            media_type="application/json",
+            status_code=202 if result["accepted"] else 409,
+        )
+
+    @app.get("/api/monitor/fields")
+    def monitoring_fields():
+        return _monitor().fields_geojson()
+
+    @app.post("/api/monitor/fields/import")
+    async def monitoring_import_fields(
+        file: UploadFile = File(...),
+        farm_name: str = Form(default="Демо-господарство"),
+    ):
+        suffix = Path(file.filename or "upload").suffix
+        too_large = False
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+            temp_path = Path(handle.name)
+            written = 0
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > _monitor().settings.max_upload_bytes:
+                    too_large = True
+                    break
+                handle.write(chunk)
+        if too_large:
+            temp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=413, detail="Upload exceeds the configured size limit.")
+        try:
+            return _monitor().import_fields(temp_path, farm_name=farm_name, source_name=file.filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    @app.post("/api/monitor/jobs")
+    def monitoring_run_job(request: MonitoringJobInput):
+        try:
+            return _monitor().run_job(**request.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/monitor/jobs/{job_id}")
+    def monitoring_job(job_id: str):
+        payload = _monitor().get_job(job_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return payload
+
+    @app.get("/api/monitor/series/{field_id}")
+    def monitoring_series(field_id: str, index: str = "NDVI"):
+        if index.upper() not in {"TRUE_COLOR", "NDVI", "NDRE", "NDMI", "NDWI", "EVI", "SAVI"}:
+            raise HTTPException(status_code=422, detail="Unsupported index.")
+        return {"field_id": field_id, "index": index.upper(), "points": _monitor().time_series(field_id, index)}
+
+    @app.get("/api/monitor/alerts")
+    def monitoring_alerts():
+        return {"alerts": _monitor().alerts()}
+
+    @app.get("/api/monitor/export/stats.csv")
+    def monitoring_export_csv():
+        return Response(
+            content="\ufeff" + _monitor().csv_export(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="field-monitoring-stats.csv"'},
+        )
+
+    @app.get("/api/monitor/assets/{asset_id}")
+    def monitoring_asset(asset_id: str):
+        asset = _monitor().asset(asset_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return FileResponse(
+            asset["path"],
+            media_type="image/tiff",
+            filename="{0}_{1}.tif".format(asset["field_id"], asset["index_name"].lower()),
+            headers={"X-Content-SHA256": asset["sha256"], "X-Algorithm-Version": asset["algorithm_version"]},
+        )
+
+    @app.get("/api/monitor/assets/{asset_id}/preview-meta")
+    def monitoring_asset_preview_meta(asset_id: str, max_size: int = 1200):
+        preview = _monitor().asset_preview(asset_id, max_size=max_size)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return {
+            "bounds_wgs84": preview["bounds_wgs84"],
+            "width": preview["width"],
+            "height": preview["height"],
+            "asset": preview["asset"],
+            "image_url": "/api/monitor/assets/{0}/preview.png?max_size={1}".format(asset_id, max_size),
+        }
+
+    @app.get("/api/monitor/assets/{asset_id}/preview.png")
+    def monitoring_asset_preview_png(asset_id: str, max_size: int = 1200):
+        preview = _monitor().asset_preview(asset_id, max_size=max_size)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return Response(
+            content=preview["png"],
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600", "X-Content-SHA256": preview["asset"]["sha256"]},
+        )
+
+    @app.get("/api/monitor/qgis-qa-manifest")
+    def monitoring_qgis_manifest(limit: int = 100):
+        return _monitor().qgis_qa_manifest(limit=limit)
+
     return app
 
 
-__all__ = ["PreviewViewInput", "SnapshotRequest", "SnapshotStore", "create_app"]
+__all__ = ["MonitoringJobInput", "PreviewViewInput", "SnapshotRequest", "SnapshotStore", "create_app"]

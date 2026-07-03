@@ -99,6 +99,13 @@ class BridgeClientTests(unittest.TestCase):
         self.assertEqual(
             tool_names,
             [
+                "monitoring_alerts",
+                "monitoring_import_fields",
+                "monitoring_job_status",
+                "monitoring_qgis_qa_manifest",
+                "monitoring_report",
+                "monitoring_run_job",
+                "monitoring_status",
                 "qgis_add_field",
                 "qgis_add_polygon_feature",
                 "qgis_calculate_area_field",
