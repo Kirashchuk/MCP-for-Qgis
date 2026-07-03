@@ -10,12 +10,16 @@ from unittest.mock import patch
 import numpy as np
 import rasterio
 import httpx
+import fiona
 from fastapi.testclient import TestClient
 from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds
+from shapely.geometry import Polygon, mapping
+from shapely.geometry import shape as shapely_shape
 
 from codex_qgis_mcp.monitoring.config import MonitoringSettings
 from codex_qgis_mcp.monitoring.fields import FieldImportError
+from codex_qgis_mcp.monitoring.forward import prepare_forward_farm, source_manifest
 from codex_qgis_mcp.monitoring.pipeline import calculate_indices
 from codex_qgis_mcp.monitoring.providers import (
     CdsePublicCogProvider, CdseStacProvider, MockSceneProvider, SceneDescriptor,
@@ -77,6 +81,50 @@ class MonitoringTests(unittest.TestCase):
             self.service.import_fields(archive_path)
         self.assertIn("sidecar", str(context.exception))
 
+    def test_forward_full_farm_import_is_filtered_repaired_preserved_and_idempotent(self):
+        source = self.root / "Forward fixture.shp"
+        schema = {
+            "geometry": "Polygon",
+            "properties": {
+                "id": "int",
+                "Area": "float",
+                "Field_Name": "str:20",
+                "Area_dron": "float",
+                "Culture23": "str:12",
+                "Cult 2024": "str:15",
+            },
+        }
+        with fiona.open(source, "w", driver="ESRI Shapefile", crs="EPSG:32636", schema=schema, encoding="UTF-8") as sink:
+            sink.write({
+                "geometry": mapping(Polygon([(608000, 5560000), (608100, 5560000), (608100, 5560100), (608000, 5560100), (608000, 5560000)])),
+                "properties": {"id": 1, "Area": 1.0, "Field_Name": "СОВ№1", "Area_dron": 1.0, "Culture23": None, "Cult 2024": "Wheat"},
+            })
+            sink.write({
+                "geometry": mapping(Polygon([(608200, 5560000), (608300, 5560100), (608200, 5560100), (608300, 5560000), (608200, 5560000)])),
+                "properties": {"id": 2, "Area": 1.0, "Field_Name": None, "Area_dron": 1.0, "Culture23": "СОГ№2", "Cult 2024": "Soy"},
+            })
+            sink.write({
+                "geometry": mapping(Polygon([(608400, 5560000), (608500, 5560000), (608500, 5560100), (608400, 5560100), (608400, 5560000)])),
+                "properties": {"id": None, "Area": None, "Field_Name": None, "Area_dron": None, "Culture23": None, "Cult 2024": None},
+            })
+
+        before = source_manifest(source)
+        first = prepare_forward_farm(self.service, source, farm_name="Forward")
+        after = source_manifest(source)
+        second = prepare_forward_farm(self.service, source, farm_name="Forward")
+
+        self.assertEqual(before, after)
+        self.assertEqual(first["report"]["source_feature_count"], 3)
+        self.assertEqual(first["report"]["included_field_count"], 2)
+        self.assertEqual(first["report"]["excluded_feature_count"], 1)
+        self.assertEqual(first["report"]["invalid_identified_count"], 1)
+        self.assertEqual(first["import"]["inserted_count"], 2)
+        self.assertEqual(second["import"]["inserted_count"], 0)
+        self.assertEqual(second["import"]["duplicate_count"], 2)
+        fields = self.service.fields_geojson()["features"]
+        self.assertEqual({item["properties"]["name"] for item in fields}, {"СОВ№1", "СОГ№2"})
+        self.assertEqual(first["totals"]["field_count"], 2)
+
     def test_indices_match_explicit_formulas(self):
         shape = (2, 2)
         bands = {name: np.full(shape, value, dtype="float32") for name, value in {
@@ -87,6 +135,22 @@ class MonitoringTests(unittest.TestCase):
         self.assertAlmostEqual(float(result["NDRE"][0, 0]), (0.55 - 0.3) / (0.55 + 0.3), places=6)
         self.assertAlmostEqual(float(result["NDMI"][0, 0]), (0.6 - 0.25) / (0.6 + 0.25), places=6)
         self.assertAlmostEqual(float(result["NDWI"][0, 0]), (0.2 - 0.6) / (0.2 + 0.6), places=6)
+
+    def test_multi_field_catalogue_search_uses_conservative_envelope(self):
+        self.service.import_fields(self.geojson_path, farm_name="Тестове господарство")
+        captured = {}
+
+        class CaptureProvider:
+            def search(self, aoi_geojson, start_date, end_date, max_cloud_cover):
+                captured["aoi"] = aoi_geojson
+                return []
+
+        self.service._provider = lambda name: CaptureProvider()
+        result = self.service.run_job("mock", "2026-06-01", "2026-06-30", 80)
+        search_geometry = shapely_shape(captured["aoi"])
+        field_geometry = shapely_shape(self.service.fields_geojson()["features"][0]["geometry"])
+        self.assertTrue(search_geometry.equals(field_geometry.envelope))
+        self.assertEqual(result["result"]["scene_count"], 0)
 
     def test_vertical_slice_cog_provenance_stats_alerts_and_idempotency(self):
         imported, first = self._import_and_run()
@@ -273,6 +337,33 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(raster.bands["B11"].shape, raster.scl.shape)
         self.assertAlmostEqual(float(np.nanmedian(raster.bands["B02"])), 0.2, places=5)
         self.assertTrue(np.all(raster.scl == 4))
+
+    def test_cdse_public_cog_mosaics_adjacent_tiles_per_acquisition(self):
+        provider = CdsePublicCogProvider("https://catalog.invalid/v1")
+        acquired = "2026-07-02T08:46:01Z"
+        first = SceneDescriptor(
+            provider="cdse_cog", external_id="S2C_TILE_36UWA", acquisition_time=acquired,
+            processing_baseline="05.12", cloud_cover_catalog=9.0,
+            source_url="https://catalog.invalid/items/36UWA",
+            metadata={"asset_provenance": {"B02": {"href": "one"}}, "cdse_stac": {"id": "36UWA"}},
+        )
+        second = SceneDescriptor(
+            provider="cdse_cog", external_id="S2C_TILE_36UXA", acquisition_time=acquired,
+            processing_baseline="05.12", cloud_cover_catalog=12.0,
+            source_url="https://catalog.invalid/items/36UXA",
+            metadata={"asset_provenance": {"B02": {"href": "two"}}, "cdse_stac": {"id": "36UXA"}},
+        )
+        mosaics = provider._mosaic_scenes([second, first])
+        self.assertEqual(len(mosaics), 1)
+        self.assertTrue(mosaics[0].external_id.startswith("S2_MOSAIC_20260702084601_"))
+        self.assertEqual(mosaics[0].cloud_cover_catalog, 12.0)
+        self.assertEqual(mosaics[0].metadata["cdse_product_ids"], ["S2C_TILE_36UWA", "S2C_TILE_36UXA"])
+        self.assertEqual(len(mosaics[0].metadata["mosaic_tiles"]), 2)
+        provenance = self.service.pipeline._provenance(
+            {"geometry_sha256": "field-geometry"}, mosaics[0], "NDVI", "output-hash", "formula"
+        )
+        self.assertEqual(len(provenance["catalogue_sources"]["mosaic_tiles"]), 2)
+        self.assertEqual(set(provenance["source_assets"]), {"S2C_TILE_36UWA", "S2C_TILE_36UXA"})
 
     def test_hosting_basic_auth_protects_dashboard_but_not_healthcheck(self):
         self._import_and_run()

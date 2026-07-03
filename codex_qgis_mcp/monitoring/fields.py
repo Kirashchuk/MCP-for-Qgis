@@ -215,8 +215,9 @@ class FieldImporter:
         return None
 
     def _field_name(self, properties, index):
+        folded = {str(key).casefold(): value for key, value in properties.items()}
         for key in ("name", "field_name", "field", "назва", "поле"):
-            value = properties.get(key)
+            value = folded.get(key)
             if value not in (None, ""):
                 return re.sub(r"\s+", " ", str(value)).strip()[:200]
         return "Поле {0}".format(index + 1)

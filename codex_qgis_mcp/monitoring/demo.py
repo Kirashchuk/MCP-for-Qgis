@@ -8,6 +8,7 @@ from pyproj import CRS, Transformer
 from shapely.geometry import mapping, shape
 from shapely.ops import transform
 
+from .forward import prepare_forward_farm
 from .service import MonitoringService
 
 
@@ -46,11 +47,23 @@ def build_demo_geojson(output_path, source_path=None):
 def prepare_demo(service=None, source_path=None):
     service = service or MonitoringService()
     existing = service.database.fetchone("SELECT COUNT(*) AS count FROM fields")["count"]
-    fixture_path = service.settings.runtime_root / "fixtures" / "forward_demo.geojson"
-    provenance = build_demo_geojson(fixture_path, source_path=source_path)
     imported = None
     if not existing:
-        imported = service.import_fields(fixture_path, farm_name="Forward — локальний demo")
+        resolved_source = Path(source_path or os.environ.get("QGIS_MONITOR_DEMO_SOURCE", DEFAULT_SOURCE))
+        if resolved_source.is_file():
+            imported = prepare_forward_farm(service, resolved_source, farm_name="Forward")
+            provenance = {
+                "kind": "local-source-full-farm-copy",
+                "source": str(resolved_source),
+                "included_fields": imported["report"]["included_field_count"],
+                "excluded_geometries": imported["report"]["excluded_feature_count"],
+            }
+        else:
+            fixture_path = service.settings.runtime_root / "fixtures" / "forward_demo.geojson"
+            provenance = build_demo_geojson(fixture_path, source_path=source_path)
+            imported = service.import_fields(fixture_path, farm_name="Forward — локальний demo")
+    else:
+        provenance = {"kind": "existing-runtime", "field_count": existing}
     job = service.run_job(provider="mock", start_date="2026-06-01", end_date="2026-06-30", max_cloud_cover=80)
     return {
         "demo": True,

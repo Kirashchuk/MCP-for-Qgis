@@ -27,6 +27,10 @@ All mutating operations create a `GeoPackage` backup before editing data.
 
 ## ASCII Architecture Diagram
 
+This bridge-level diagram is intentionally compact. The full Agro EO system,
+trust boundaries, Forward ingestion flow, deterministic EO pipeline and
+production target are documented in `docs/architecture-ascii.md`.
+
 ```text
                          +----------------------+
                          |      Codex / MCP     |

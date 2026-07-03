@@ -4,7 +4,7 @@
 
 This repository also contains a local-first, deterministic Sentinel-2 field-monitoring vertical slice. It preserves the QGIS bridge split: the QGIS 3.20.1 plugin remains Python 3.9.5 and vector-focused; all raster work runs in the Python 3.11+ process.
 
-The one-command demo imports a copy of one polygon from `C:\Users\user\Desktop\Агро\Shape QGIS Migration\Forward 2023.shp` when available. It never edits that source. If the source is absent, it creates a clearly labelled synthetic polygon. Satellite arrays are deterministic offline fixtures and are always displayed as `OFFLINE MOCK — НЕ LIVE`.
+The one-command demo imports every identifiable field from `C:\Users\user\Desktop\Агро\Shape QGIS Migration\Forward 2023.shp` when available. It never edits that source. The reviewed source currently contains 51 polygons: 45 have a field code and are imported, while six unlabeled overlapping/reference geometries are excluded with an audit report. If the source is absent, the demo creates one clearly labelled synthetic polygon. Satellite arrays are deterministic offline fixtures and are always displayed as `OFFLINE MOCK — НЕ LIVE`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\run_monitoring_demo.ps1
@@ -41,6 +41,12 @@ The currently running credentialless live mode uses official CDSE STAC for scene
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\run_monitoring_live.ps1
+```
+
+The command prepares a fresh `runtime\monitoring-forward-live` by default and idempotently imports the complete reviewed Forward field set before starting the scheduler. To prepare/import only:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\import_forward_farm.ps1
 ```
 
 Open `http://127.0.0.1:8765/monitoring`. This mode is named `cdse_cog`; the UI and provenance identify both the authoritative CDSE item and the public COG asset. Earth Search is a free public catalogue without a production SLA, so the exact-product check fails closed rather than substituting a different acquisition.
@@ -88,6 +94,8 @@ Docker Desktop 4.80.0 and WSL 2.7.10.0 are installed on this workstation. The Do
 
 Use the dashboard or MCP tool `monitoring_import_fields`. Supported formats are ZIP Shapefile, GeoJSON and GeoPackage. ZIP imports require same-stem `.shp`, `.shx`, `.dbf` and `.prj`; `.cpg` absence is warned. Archive traversal, symlinks and expanded size are bounded. CRS is mandatory, geometries are validated/repaired into a separate WGS84 copy, and duplicates are identified by normalized geometry SHA-256. `field_id` is UUIDv5 over farm identity plus normalized geometry, so renaming a field does not change its identity.
 
+The Forward-specific preparation command additionally hashes all canonical Shapefile components, resolves names from `Field_Name` with a strict field-code fallback in `Culture23`, records every excluded source index, and then calls the same generic importer. Current acceptance values are 45 fields, six excluded unlabeled geometries and two repaired identified geometries. See [the full-farm specification](docs/spec-forward-full-farm.md).
+
 ### Quality and formulas
 
 The target grid is 10 m. 20 m spectral bands use bilinear resampling; SCL uses nearest-neighbour. SCL classes 0, 1, 3, 7, 8, 9, 10 and 11 are invalid. NoData is `NaN` internally and `-9999` in index GeoTIFFs. Spectral scale/offset comes from each STAC asset; negative reflectance is clamped to zero to match Sentinel Hub `harmonizeValues=true`. This can saturate normalized indices for atmospherically over-corrected pixels, so EVI/SAVI and the source RGB should be reviewed alongside NDVI. Each observation also has a masked true-colour RGB COG for the web map. Formulas and complete provenance are documented in [the monitoring specification](docs/monitoring-spec.md).
@@ -112,7 +120,7 @@ mcp_servers:
     args: ["-m", "codex_qgis_mcp.server"]
     env:
       QGIS_MONITOR_PROVIDER: "cdse_cog"
-      QGIS_MONITOR_RUNTIME: "C:\\Users\\user\\Desktop\\MCP for QGIS\\runtime\\monitoring-live"
+      QGIS_MONITOR_RUNTIME: "C:\\Users\\user\\Desktop\\MCP for QGIS\\runtime\\monitoring-forward-live"
     tools:
       include: [monitoring_status, monitoring_run_job, monitoring_job_status, monitoring_report, monitoring_alerts, monitoring_qgis_qa_manifest]
       resources: false
@@ -160,7 +168,7 @@ Current limits:
 - no “real-time” claim is made: the UI shows acquisition time and the reason a scene was skipped;
 - QGIS 3.44 docs are conceptual; plugin behavior is verified against installed QGIS 3.20.1.
 
-Architecture, security and external-resource decisions are in [ADR-0002](docs/adr/ADR-0002-field-monitoring-runtime.md), [the threat model](docs/threat-model.md) and [the dated audit](docs/audit-2026-07-03.md).
+Architecture, security and external-resource decisions are in the [complete ASCII architecture](docs/architecture-ascii.md), [ADR-0002](docs/adr/ADR-0002-field-monitoring-runtime.md), [the threat model](docs/threat-model.md) and [the dated audit](docs/audit-2026-07-03.md).
 
 This project connects Codex to a live `QGIS 3.20.1` desktop session through a two-part bridge:
 

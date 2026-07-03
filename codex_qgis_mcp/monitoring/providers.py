@@ -153,7 +153,16 @@ class CdseStacProvider:
                 retry_after = response.headers.get("Retry-After")
                 delay = min(30.0, float(retry_after)) if retry_after and retry_after.isdigit() else min(8.0, 2.0 ** attempt)
                 time.sleep(delay)
-            features = response.json().get("features", [])
+            try:
+                response_payload = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    "CDSE STAC returned a non-JSON response (HTTP {0}, content-type {1}). "
+                    "The catalogue or its request firewall may be temporarily unavailable.".format(
+                        response.status_code, response.headers.get("content-type", "unknown")
+                    )
+                ) from exc
+            features = response_payload.get("features", [])
         scenes = []
         for feature in features:
             properties = feature.get("properties", {})
@@ -391,26 +400,42 @@ class CdsePublicCogProvider(CdseStacProvider):
                     "asset_provenance": asset_provenance,
                 },
             ))
+        mosaic_scenes = self._mosaic_scenes(matched)
         self.search_report = {
             "cdse_scene_count": len(cdse_scenes),
             "public_cog_match_count": len(matched),
+            "mosaic_scene_count": len(mosaic_scenes),
             "unmatched_cdse_products": unmatched,
             "matching_policy": "Exact CDSE product id == Earth Search s2:product_uri without .SAFE",
         }
-        return matched
+        return mosaic_scenes
 
     def load(self, descriptor, bounds_wgs84):
         target_crs, projected_bounds, width, height = self._target_grid(bounds_wgs84)
         transform = from_origin(projected_bounds[0], projected_bounds[3], 10.0, 10.0)
-        assets = descriptor.metadata.get("asset_provenance") or {}
+        tile_records = descriptor.metadata.get("mosaic_tiles") or [{
+            "external_id": descriptor.external_id,
+            "asset_provenance": descriptor.metadata.get("asset_provenance") or {},
+        }]
         bands = {}
         for band_name in self.SPECTRAL_BANDS:
-            bands[band_name] = self._read_asset(
-                assets[band_name], target_crs, transform, width, height, Resampling.bilinear, spectral=True
-            )
-        scl = self._read_asset(
-            assets["SCL"], target_crs, transform, width, height, Resampling.nearest, spectral=False
-        ).astype("uint8")
+            mosaic = np.full((height, width), np.nan, dtype="float32")
+            for tile in tile_records:
+                values = self._read_asset(
+                    tile["asset_provenance"][band_name], target_crs, transform, width, height,
+                    Resampling.bilinear, spectral=True,
+                )
+                fill = ~np.isfinite(mosaic) & np.isfinite(values)
+                mosaic[fill] = values[fill]
+            bands[band_name] = mosaic
+        scl = np.zeros((height, width), dtype="uint8")
+        for tile in tile_records:
+            values = self._read_asset(
+                tile["asset_provenance"]["SCL"], target_crs, transform, width, height,
+                Resampling.nearest, spectral=False,
+            ).astype("uint8")
+            fill = (scl == 0) & (values != 0)
+            scl[fill] = values[fill]
         return SceneRaster(
             descriptor=descriptor,
             bands=bands,
@@ -419,12 +444,63 @@ class CdsePublicCogProvider(CdseStacProvider):
             crs=target_crs,
         )
 
+    def _mosaic_scenes(self, scenes):
+        grouped = {}
+        for scene in scenes:
+            key = (scene.acquisition_time, scene.processing_baseline)
+            grouped.setdefault(key, []).append(scene)
+        output = []
+        for (acquisition_time, baseline), group in sorted(grouped.items()):
+            group = sorted(group, key=lambda item: item.external_id)
+            if len(group) == 1:
+                output.append(group[0])
+                continue
+            product_ids = [item.external_id for item in group]
+            digest = hashlib.sha256("|".join(product_ids).encode("utf-8")).hexdigest()[:12]
+            compact_time = re.sub(r"[^0-9]", "", acquisition_time)[:14]
+            tiles = [{
+                "external_id": item.external_id,
+                "source_url": item.source_url,
+                "cdse_stac_item": item.metadata.get("cdse_stac_item"),
+                "earth_search_item": item.metadata.get("earth_search_item"),
+                "earth_search_id": item.metadata.get("earth_search_id"),
+                "asset_provenance": item.metadata.get("asset_provenance") or {},
+            } for item in group]
+            output.append(SceneDescriptor(
+                provider=self.name,
+                external_id="S2_MOSAIC_{0}_{1}".format(compact_time, digest),
+                acquisition_time=acquisition_time,
+                processing_baseline=baseline,
+                cloud_cover_catalog=max(item.cloud_cover_catalog for item in group),
+                source_url=group[0].source_url,
+                metadata={
+                    "fixture": False,
+                    "live": True,
+                    "collection": "sentinel-2-l2a",
+                    "mosaic": True,
+                    "mosaic_policy": "same acquisition time and processing baseline; first valid pixel by sorted product id",
+                    "cdse_product_ids": product_ids,
+                    "mosaic_tiles": tiles,
+                    "spectral_harmonization": "Sentinel Hub parity: scale+offset, then clamp negative reflectance to zero",
+                    "harmonize_values": True,
+                },
+            ))
+        return output
+
     def _post_search(self, client, url, payload):
         for attempt in range(4):
             response = client.post(url, json=payload)
             if response.status_code not in {429, 500, 502, 503, 504}:
                 response.raise_for_status()
-                return response.json().get("features", [])
+                try:
+                    response_payload = response.json()
+                except ValueError as exc:
+                    raise RuntimeError(
+                        "Earth Search returned a non-JSON response (HTTP {0}, content-type {1}).".format(
+                            response.status_code, response.headers.get("content-type", "unknown")
+                        )
+                    ) from exc
+                return response_payload.get("features", [])
             if attempt == 3:
                 response.raise_for_status()
             retry_after = response.headers.get("Retry-After")

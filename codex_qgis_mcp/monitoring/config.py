@@ -14,7 +14,7 @@ class MonitoringSettings:
     cdse_client_id: str | None = None
     cdse_client_secret: str | None = None
     cdse_access_token: str | None = None
-    algorithm_version: str = "eo-indices-scl-v1.2.0"
+    algorithm_version: str = "eo-indices-scl-v1.3.0"
     max_upload_bytes: int = 100 * 1024 * 1024
     alert_threshold: float = 0.05
     alert_min_history: int = 2

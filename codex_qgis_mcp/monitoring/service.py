@@ -85,7 +85,11 @@ class MonitoringService:
             try:
                 provider_instance = self._provider(provider_name)
                 aoi = unary_union([shape(json.loads(field["geometry_json"])) for field in fields])
-                scenes = provider_instance.search(mapping(aoi), start_date, end_date, float(max_cloud_cover))
+                # Detailed multi-field boundaries can exceed catalogue/WAF request limits.
+                # The envelope is a conservative search geometry: it may return extra scenes,
+                # but it cannot omit a scene intersecting any field. Pixel clipping still uses
+                # the exact stored field geometries below.
+                scenes = provider_instance.search(mapping(aoi.envelope), start_date, end_date, float(max_cloud_cover))
                 scene_results = []
                 for descriptor in scenes:
                     self._upsert_scene(job_id, descriptor)
@@ -100,8 +104,12 @@ class MonitoringService:
                     expected_assets = len(fields) * 7
                     expected_stats = len(fields) * 6
                     if existing_assets >= expected_assets and existing_stats >= expected_stats:
+                        refreshed = self.pipeline.refresh_provenance(descriptor, fields)
                         self._set_job_scene(job_id, descriptor.scene_id, "reused")
-                        scene_results.append({"scene_id": descriptor.scene_id, "state": "reused", "asset_count": existing_assets})
+                        scene_results.append({
+                            "scene_id": descriptor.scene_id, "state": "reused",
+                            "asset_count": existing_assets, "provenance_refreshed": refreshed,
+                        })
                         continue
                     raster = provider_instance.load(descriptor, aoi.bounds)
                     result = self.pipeline.process_scene(raster, fields, job_id)
@@ -389,8 +397,10 @@ class MonitoringService:
     def _upsert_scene(self, job_id, descriptor):
         with self.database.transaction() as connection:
             connection.execute(
-                "INSERT OR IGNORE INTO scenes(scene_id,provider,external_id,acquisition_time,processing_baseline,cloud_cover_catalog,"
-                "source_url,metadata_json,discovered_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO scenes(scene_id,provider,external_id,acquisition_time,processing_baseline,cloud_cover_catalog,"
+                "source_url,metadata_json,discovered_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(scene_id) DO UPDATE SET processing_baseline=excluded.processing_baseline,"
+                "cloud_cover_catalog=excluded.cloud_cover_catalog,source_url=excluded.source_url,metadata_json=excluded.metadata_json",
                 (descriptor.scene_id, descriptor.provider, descriptor.external_id, descriptor.acquisition_time,
                  descriptor.processing_baseline, descriptor.cloud_cover_catalog, descriptor.source_url,
                  json.dumps(descriptor.metadata, ensure_ascii=False), utc_now()),

@@ -76,6 +76,10 @@ class EoPipeline:
                 rows, cols = np.where(inside)
                 if rows.size == 0:
                     continue
+                if not np.any(inside & spectral_valid):
+                    # A catalogue scene/tile can intersect the farm envelope while
+                    # having no pixel coverage for this particular field.
+                    continue
                 row_min, row_max = int(rows.min()), int(rows.max()) + 1
                 col_min, col_max = int(cols.min()), int(cols.max()) + 1
                 window = Window(col_min, row_min, col_max - col_min, row_max - row_min)
@@ -191,6 +195,7 @@ class EoPipeline:
         path = Path(path)
         intermediate = path.with_suffix(".tmp.tif")
         display = np.clip(rgb / 0.30, 0.0, 1.0) ** (1.0 / 2.2)
+        display = np.nan_to_num(display, nan=0.0, posinf=1.0, neginf=0.0)
         output = np.rint(display * 255.0).astype("uint8")
         output[:, ~valid] = 0
         height, width = output.shape[1:]
@@ -221,6 +226,24 @@ class EoPipeline:
             os.replace(intermediate, path)
 
     def _provenance(self, field, scene, index_name, output_hash, formula):
+        mosaic_tiles = scene.metadata.get("mosaic_tiles") or []
+        if mosaic_tiles:
+            catalogue_sources = {"mosaic_tiles": [{
+                "external_id": tile.get("external_id"),
+                "cdse_stac_item": tile.get("cdse_stac_item") or tile.get("source_url"),
+                "earth_search_item": tile.get("earth_search_item"),
+                "earth_search_id": tile.get("earth_search_id"),
+            } for tile in mosaic_tiles]}
+            source_assets = {
+                tile.get("external_id"): tile.get("asset_provenance") or {}
+                for tile in mosaic_tiles
+            }
+        else:
+            catalogue_sources = {
+                "cdse_stac_item": scene.metadata.get("cdse_stac_item"),
+                "earth_search_item": scene.metadata.get("earth_search_item"),
+            }
+            source_assets = scene.metadata.get("asset_provenance")
         return {
             "algorithm_version": self.settings.algorithm_version,
             "index": index_name,
@@ -239,11 +262,8 @@ class EoPipeline:
             "source_scene_id": scene.scene_id,
             "source_external_id": scene.external_id,
             "source_url": scene.source_url,
-            "catalogue_sources": {
-                "cdse_stac_item": scene.metadata.get("cdse_stac_item"),
-                "earth_search_item": scene.metadata.get("earth_search_item"),
-            },
-            "source_assets": scene.metadata.get("asset_provenance"),
+            "catalogue_sources": catalogue_sources,
+            "source_assets": source_assets,
             "spectral_harmonization": scene.metadata.get(
                 "spectral_harmonization",
                 "Sentinel Hub Process API harmonizeValues=true",
@@ -255,6 +275,30 @@ class EoPipeline:
             "output_sha256": output_hash,
             "created_at": utc_now(),
         }
+
+    def refresh_provenance(self, scene, fields):
+        field_by_id = {field["field_id"]: field for field in fields}
+        rows = self.database.fetchall(
+            "SELECT asset_id,field_id,index_name,sha256 FROM assets "
+            "WHERE scene_id=? AND algorithm_version=?",
+            (scene.scene_id, self.settings.algorithm_version),
+        )
+        with self.database.transaction() as connection:
+            for row in rows:
+                field = field_by_id.get(row["field_id"])
+                if field is None:
+                    continue
+                formula = (
+                    "R=B04, G=B03, B=B02; fixed 0..0.30 reflectance stretch and gamma 1/2.2"
+                    if row["index_name"] == "TRUE_COLOR"
+                    else INDEX_DEFINITIONS[row["index_name"]]["formula"]
+                )
+                provenance = self._provenance(field, scene, row["index_name"], row["sha256"], formula)
+                connection.execute(
+                    "UPDATE assets SET provenance_json=? WHERE asset_id=?",
+                    (json.dumps(provenance, ensure_ascii=False), row["asset_id"]),
+                )
+        return len(rows)
 
     def _publish(self, temp_path, final_path, created_files):
         final_path.parent.mkdir(parents=True, exist_ok=True)
